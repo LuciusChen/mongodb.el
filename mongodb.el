@@ -21,10 +21,10 @@
 
 (require 'cl-lib)
 (require 'gnutls)
+(require 'hex-util)
 (require 'seq)
 (require 'subr-x)
 (require 'ucs-normalize)
-(require 'url-parse)
 (require 'url-util)
 
 (defgroup mongodb nil
@@ -63,15 +63,11 @@
 
 (defconst mongodb-version "0.1.1")
 
-
-
-
-
 (define-error 'mongodb-error "MongoDB wire protocol error")
 
 (defconst mongodb--int32-min (- (expt 2 31)))
 (defconst mongodb--int32-max (1- (expt 2 31)))
-(defconst mongodb--uint32-mod (expt 2 32))
+(defconst mongodb--uint32-max (1- (expt 2 32)))
 (defconst mongodb--uint64-mod (expt 2 64))
 (defconst mongodb--int64-sign (expt 2 63))
 (defconst mongodb--int64-min (- mongodb--int64-sign))
@@ -340,58 +336,23 @@ PATTERN is the regex pattern.  OPTIONS is a BSON regex option string."
     (setf (mongodb--reader-pos reader) (1+ end))
     (mongodb--decode-utf8-strict (substring data start end))))
 
-(defun mongodb--utf8-continuation-p (byte)
-  "Return non-nil when BYTE is a UTF-8 continuation byte."
-  (and byte (<= #x80 byte) (<= byte #xbf)))
-
-(defun mongodb--valid-utf8-p (bytes)
-  "Return non-nil when BYTES is structurally valid UTF-8."
-  (let ((pos 0)
-        (length (length bytes))
-        valid)
-    (setq valid t)
-    (while (and valid (< pos length))
-      (let ((first (aref bytes pos)))
-        (cond
-         ((<= first #x7f) (setq pos (1+ pos)))
-         ((<= #xc2 first #xdf)
-          (setq valid (mongodb--utf8-continuation-p
-                       (and (< (1+ pos) length) (aref bytes (1+ pos))))
-                pos (+ pos 2)))
-         ((<= #xe0 first #xef)
-          (let ((second (and (< (1+ pos) length) (aref bytes (1+ pos))))
-                (third (and (< (+ pos 2) length) (aref bytes (+ pos 2)))))
-            (setq valid
-                  (and second
-                       (if (= first #xe0) (<= #xa0 second #xbf)
-                         (if (= first #xed) (<= #x80 second #x9f)
-                           (mongodb--utf8-continuation-p second)))
-                       (mongodb--utf8-continuation-p third))
-                  pos (+ pos 3))))
-         ((<= #xf0 first #xf4)
-          (let ((second (and (< (1+ pos) length) (aref bytes (1+ pos))))
-                (third (and (< (+ pos 2) length) (aref bytes (+ pos 2))))
-                (fourth (and (< (+ pos 3) length) (aref bytes (+ pos 3)))))
-            (setq valid
-                  (and second
-                       (if (= first #xf0) (<= #x90 second #xbf)
-                         (if (= first #xf4) (<= #x80 second #x8f)
-                           (mongodb--utf8-continuation-p second)))
-                       (mongodb--utf8-continuation-p third)
-                       (mongodb--utf8-continuation-p fourth))
-                  pos (+ pos 4))))
-         (t (setq valid nil)))))
-    valid))
+(defun mongodb--utf8-bytes (string)
+  "Return STRING encoded as unibyte UTF-8."
+  (encode-coding-string string 'utf-8-unix))
 
 (defun mongodb--decode-utf8-strict (bytes)
   "Decode UTF-8 BYTES, rejecting malformed input."
-  (unless (mongodb--valid-utf8-p bytes)
-    (signal 'mongodb-error (list "MongoDB BSON contains invalid UTF-8")))
-  (decode-coding-string bytes 'utf-8 t))
+  (let ((decoded (decode-coding-string bytes 'utf-8-unix t)))
+    (when (and (multibyte-string-p decoded)
+               (cl-loop for ch across decoded
+                        thereis (or (> ch #x10ffff)
+                                    (<= #xd800 ch #xdfff))))
+      (signal 'mongodb-error (list "MongoDB BSON contains invalid UTF-8")))
+    decoded))
 
 (defun mongodb--encode-cstring (string)
   "Return STRING encoded as BSON cstring."
-  (let ((bytes (encode-coding-string (format "%s" string) 'utf-8 t)))
+  (let ((bytes (mongodb--utf8-bytes (format "%s" string))))
     (when (cl-position 0 bytes)
       (signal 'mongodb-error
               (list (format "MongoDB document key contains NUL: %S" string))))
@@ -399,7 +360,7 @@ PATTERN is the regex pattern.  OPTIONS is a BSON regex option string."
 
 (defun mongodb--encode-string-value (string)
   "Return STRING encoded as a BSON string value."
-  (let ((bytes (encode-coding-string string 'utf-8 t)))
+  (let ((bytes (mongodb--utf8-bytes string)))
     (concat (mongodb--pack-int32 (1+ (length bytes)))
             bytes
             (unibyte-string 0))))
@@ -450,20 +411,15 @@ DOCUMENT may be a `mongodb-document', hash table, alist, or nil.  Signal
 `mongodb-error' when DOCUMENT is not document-shaped."
   (mongodb--document-pairs document))
 
-(defun mongodb--hex-to-bytes (hex expected-length name)
-  "Return HEX decoded as bytes after validating EXPECTED-LENGTH for NAME."
-  (unless (and (stringp hex)
-               (= (length hex) expected-length)
-               (string-match-p "\\`[0-9a-fA-F]+\\'" hex))
-    (signal 'mongodb-error
-            (list (format "Invalid MongoDB %s: %S" name hex))))
-  (apply #'unibyte-string
-         (cl-loop for i from 0 below expected-length by 2
-                  collect (string-to-number (substring hex i (+ i 2)) 16))))
-
 (defun mongodb--encode-object-id (object-id)
   "Return OBJECT-ID encoded as 12 raw bytes."
-  (mongodb--hex-to-bytes (mongodb-object-id-hex object-id) 24 "ObjectId"))
+  (let ((hex (mongodb-object-id-hex object-id)))
+    (unless (and (stringp hex)
+                 (= (length hex) 24)
+                 (string-match-p "\\`[0-9a-fA-F]+\\'" hex))
+      (signal 'mongodb-error
+              (list (format "Invalid MongoDB ObjectId: %S" hex))))
+    (decode-hex-string hex)))
 
 (defun mongodb--object-id-bytes (value)
   "Return VALUE encoded as raw MongoDB ObjectId bytes."
@@ -477,47 +433,34 @@ DOCUMENT may be a `mongodb-document', hash table, alist, or nil.  Signal
 
 (defun mongodb--decode-object-id (reader)
   "Read an ObjectId from READER as a `mongodb-object-id'."
-  (let ((bytes (mongodb--read-bytes reader 12)))
-    (mongodb-object-id
-     (mapconcat (lambda (byte) (format "%02x" byte)) bytes ""))))
+  (mongodb-object-id (encode-hex-string (mongodb--read-bytes reader 12))))
 
-(defun mongodb--uint32-value (value name)
-  "Return VALUE as an unsigned 32-bit integer for MongoDB field NAME."
-  (unless (and (integerp value)
-               (<= 0 value)
-               (< value mongodb--uint32-mod))
+(defun mongodb--check-int-range (value min max kind name)
+  "Return VALUE when it is an integer in [MIN, MAX].
+Otherwise signal `mongodb-error' describing KIND for field NAME."
+  (unless (and (integerp value) (<= min value max))
     (signal 'mongodb-error
-            (list (format "MongoDB %s must be an unsigned 32-bit integer, got %S"
-                          name value))))
-  value)
-
-(defun mongodb--int32-value (value name)
-  "Return VALUE as a signed 32-bit integer for MongoDB field NAME."
-  (unless (and (integerp value)
-               (<= mongodb--int32-min value)
-               (<= value mongodb--int32-max))
-    (signal 'mongodb-error
-            (list (format "MongoDB %s must be a signed 32-bit integer, got %S"
-                          name value))))
-  value)
-
-(defun mongodb--int64-value (value name)
-  "Return VALUE as a signed 64-bit integer for MongoDB field NAME."
-  (unless (and (integerp value)
-               (<= mongodb--int64-min value)
-               (<= value mongodb--int64-max))
-    (signal 'mongodb-error
-            (list (format "MongoDB %s must be a signed 64-bit integer, got %S"
-                          name value))))
+            (list (format "MongoDB %s must be %s, got %S" name kind value))))
   value)
 
 (defun mongodb--encode-binary (binary)
   "Return BINARY encoded as a BSON binary value."
   (let* ((subtype (mongodb-binary-subtype binary))
-         (data (mongodb--byte-string (mongodb-binary-data binary))))
+         (raw (mongodb-binary-data binary))
+         (data (cond
+                ((not (stringp raw))
+                 (signal 'mongodb-error
+                         (list (format "MongoDB binary data must be a unibyte string, got %S"
+                                       raw))))
+                ((multibyte-string-p raw)
+                 (condition-case nil
+                     (string-to-unibyte raw)
+                   (error
+                    (signal 'mongodb-error
+                            (list "MongoDB binary data must be a unibyte string")))))
+                (t raw))))
     (unless (and (integerp subtype)
-                 (<= 0 subtype)
-                 (<= subtype #xff))
+                 (<= 0 subtype #xff))
       (signal 'mongodb-error
               (list (format "Invalid MongoDB binary subtype: %S" subtype))))
     (if (= subtype 2)
@@ -666,12 +609,16 @@ DOCUMENT may be a `mongodb-document', hash table, alist, or nil.  Signal
   "Return TIMESTAMP encoded as a BSON timestamp payload."
   (concat
    (mongodb--pack-uint-le
-    (mongodb--uint32-value (mongodb-timestamp-increment timestamp)
-                         "timestamp increment")
+    (mongodb--check-int-range (mongodb-timestamp-increment timestamp)
+                              0 mongodb--uint32-max
+                              "an unsigned 32-bit integer"
+                              "timestamp increment")
     4)
    (mongodb--pack-uint-le
-    (mongodb--uint32-value (mongodb-timestamp-seconds timestamp)
-                         "timestamp seconds")
+    (mongodb--check-int-range (mongodb-timestamp-seconds timestamp)
+                              0 mongodb--uint32-max
+                              "an unsigned 32-bit integer"
+                              "timestamp seconds")
     4)))
 
 (defun mongodb--encode-array (array)
@@ -719,14 +666,16 @@ never decide a value's type."
       (concat (unibyte-string #x10)
               name
               (mongodb--pack-int32
-               (mongodb--int32-value (mongodb-int32-value value)
-                                    "int32"))))
+               (mongodb--check-int-range (mongodb-int32-value value)
+                                         mongodb--int32-min mongodb--int32-max
+                                         "a signed 32-bit integer" "int32"))))
      ((mongodb-int64-p value)
       (concat (unibyte-string #x12)
               name
               (mongodb--pack-int64
-               (mongodb--int64-value (mongodb-int64-value value)
-                                    "int64"))))
+               (mongodb--check-int-range (mongodb-int64-value value)
+                                         mongodb--int64-min mongodb--int64-max
+                                         "a signed 64-bit integer" "int64"))))
      ((mongodb-decimal128-p value)
       (concat (unibyte-string #x13)
               name
@@ -776,15 +725,16 @@ never decide a value's type."
      ((null value)
       (concat (unibyte-string #x0a) name))
      ((integerp value)
-      (if (and (>= value mongodb--int32-min)
-               (<= value mongodb--int32-max))
+      (if (<= mongodb--int32-min value mongodb--int32-max)
           (concat (unibyte-string #x10)
                   name
                   (mongodb--pack-int32 value))
         (concat (unibyte-string #x12)
                 name
                 (mongodb--pack-int64
-                 (mongodb--int64-value value "integer")))))
+                 (mongodb--check-int-range value
+                                           mongodb--int64-min mongodb--int64-max
+                                           "a signed 64-bit integer" "integer")))))
      (t
       (signal 'mongodb-error
               (list (format "Cannot encode MongoDB BSON value for %s: %S"
@@ -1003,39 +953,6 @@ Arguments: NEGATIVE, COEFFICIENT, EXPONENT."
       (setf (mongodb--reader-limit reader) parent-limit))
     (nreverse pairs)))
 
-(defun mongodb--decode-document-from-string (data)
-  "Decode BSON DATA into an alist."
-  (let* ((reader (make-mongodb--reader :data data :pos 0))
-         (document (mongodb--decode-document reader)))
-    (unless (= (mongodb--reader-pos reader) (length data))
-      (signal 'mongodb-error
-              (list "MongoDB BSON document has trailing bytes")))
-    document))
-
-(defun mongodb--byte-string (string)
-  "Return STRING as a unibyte byte string."
-  (if (multibyte-string-p string)
-      (encode-coding-string string 'raw-text t)
-    string))
-
-(defun mongodb--utf8-bytes (string)
-  "Return STRING encoded as unibyte UTF-8."
-  (encode-coding-string (format "%s" string) 'utf-8 t))
-
-(defun mongodb--base64-encode (bytes)
-  "Return BYTES as base64 without line breaks."
-  (base64-encode-string (mongodb--byte-string bytes) t))
-
-(defun mongodb--base64-decode (string)
-  "Return base64 STRING decoded as raw bytes."
-  (base64-decode-string string))
-
-(defun mongodb--bytes-to-hex (bytes)
-  "Return BYTES rendered as lowercase hexadecimal."
-  (mapconcat (lambda (byte) (format "%02x" byte))
-             (mongodb--byte-string bytes)
-             ""))
-
 (defun mongodb--pack-uint32-be (value)
   "Return VALUE packed as unsigned big-endian uint32."
   (apply #'unibyte-string
@@ -1058,7 +975,6 @@ Arguments: NEGATIVE, COEFFICIENT, EXPONENT."
 
 (defun mongodb--crc32c (data)
   "Return the CRC-32C checksum for byte string DATA."
-  (setq data (mongodb--byte-string data))
   (let ((crc #xffffffff))
     (dotimes (i (length data))
       (setq crc
@@ -1071,8 +987,6 @@ Arguments: NEGATIVE, COEFFICIENT, EXPONENT."
 
 (defun mongodb--xor-bytes (a b)
   "Return bytewise XOR of same-length byte strings A and B."
-  (setq a (mongodb--byte-string a)
-        b (mongodb--byte-string b))
   (unless (= (length a) (length b))
     (signal 'mongodb-error
             (list "Cannot XOR MongoDB byte strings with different lengths")))
@@ -1082,23 +996,11 @@ Arguments: NEGATIVE, COEFFICIENT, EXPONENT."
 
 (defun mongodb--hmac-sha256 (key data)
   "Return HMAC-SHA-256 of DATA using KEY."
-  (gnutls-hash-mac 'SHA256
-                   (copy-sequence (mongodb--byte-string key))
-                   (mongodb--byte-string data)))
+  (gnutls-hash-mac 'SHA256 (copy-sequence key) data))
 
 (defun mongodb--hmac-sha1 (key data)
   "Return HMAC-SHA-1 of DATA using KEY."
-  (gnutls-hash-mac 'SHA1
-                   (copy-sequence (mongodb--byte-string key))
-                   (mongodb--byte-string data)))
-
-(defun mongodb--sha256 (data)
-  "Return SHA-256 digest bytes of DATA."
-  (secure-hash 'sha256 (mongodb--byte-string data) nil nil t))
-
-(defun mongodb--sha1 (data)
-  "Return SHA-1 digest bytes of DATA."
-  (secure-hash 'sha1 (mongodb--byte-string data) nil nil t))
+  (gnutls-hash-mac 'SHA1 (copy-sequence key) data))
 
 (defun mongodb--pbkdf2 (hmac secret salt iterations)
   "Derive a SCRAM key from SECRET and SALT using HMAC and ITERATIONS.
@@ -1109,10 +1011,7 @@ HMAC is a function of key and data.  The derived key is one digest long."
     (signal 'mongodb-error
             (list (format "Invalid MongoDB SCRAM iteration count: %S"
                           iterations))))
-  (let* ((u (funcall hmac
-             secret
-             (concat (mongodb--byte-string salt)
-                     (mongodb--pack-uint32-be 1))))
+  (let* ((u (funcall hmac secret (concat salt (mongodb--pack-uint32-be 1))))
          (result u))
     (dotimes (_ (1- iterations))
       (let ((next-u (funcall hmac secret u)))
@@ -1354,14 +1253,12 @@ so a server should never set it."
   host
   port
   database
-  params
   credential
   (request-id 0)
   (max-bson-object-size (* 16 1024 1024))
   (max-message-size-bytes 48000000)
   (max-write-batch-size 100000)
   (closed nil)
-  live
   (busy nil)
   pending)
 
@@ -1473,17 +1370,17 @@ so a server should never set it."
                  "tls")))
     (setq allow-invalid
           (mongodb--query-option options "tlsAllowInvalidCertificates"))
-    (when allow-invalid
-      (mongodb--parse-uri-boolean allow-invalid
-                                  "tlsAllowInvalidCertificates"))
-    (setq tls-verify
-          (cond
-           ((plist-member params :tls-verify)
-            (let ((value (plist-get params :tls-verify)))
-              (and value (not (eq value :false)))))
-           ((mongodb--truthy-string-p allow-invalid) nil)
-           ((mongodb--falsey-string-p allow-invalid) t)
-           (t mongodb-tls-verify-server)))
+    (let ((allow-invalid-p
+           (when allow-invalid
+             (mongodb--parse-uri-boolean allow-invalid
+                                         "tlsAllowInvalidCertificates"))))
+      (setq tls-verify
+            (cond
+             ((plist-member params :tls-verify)
+              (let ((value (plist-get params :tls-verify)))
+                (and value (not (eq value :false)))))
+             (allow-invalid (not allow-invalid-p))
+             (t mongodb-tls-verify-server))))
     (setq endpoint
           (mongodb--parse-host-port
            (or hostspec
@@ -1564,7 +1461,7 @@ TIME, when non-nil, supplies the timestamp component."
                         (mongodb--pack-uint24-be counter))))
     (setq mongodb--object-id-counter
           (mod (1+ mongodb--object-id-counter) #x1000000))
-    (mongodb-object-id (mongodb--bytes-to-hex bytes))))
+    (mongodb-object-id (encode-hex-string bytes))))
 
 (defun mongodb--codepoint-in-ranges-p (codepoint ranges)
   "Return non-nil when CODEPOINT is included in RANGES."
@@ -1601,7 +1498,6 @@ TIME, when non-nil, supplies the timestamp component."
 (defun mongodb--saslprep-prohibited-p (char)
   "Return non-nil when CHAR is prohibited by SASLprep."
   (or (mongodb--codepoint-in-ranges-p char mongodb--saslprep-prohibited-ranges)
-      (and (<= #xFDD0 char) (<= char #xFDEF))
       (let ((low (logand char #xFFFF)))
         (or (= low #xFFFE) (= low #xFFFF)))))
 
@@ -1654,7 +1550,7 @@ TIME, when non-nil, supplies the timestamp component."
 
 (defun mongodb--scram-client-nonce ()
   "Return a printable SCRAM client nonce."
-  (mongodb--base64-encode (mongodb--random-bytes 24)))
+  (base64-encode-string (mongodb--random-bytes 24) t))
 
 (defun mongodb--scram-escape-name (name)
   "Return SCRAM escaped NAME."
@@ -1728,7 +1624,7 @@ values."
               (list "MongoDB SCRAM server message has invalid iteration count")))
     (let* ((sha256-p (equal mechanism "SCRAM-SHA-256"))
            (hmac (if sha256-p #'mongodb--hmac-sha256 #'mongodb--hmac-sha1))
-           (salt (mongodb--base64-decode salt64))
+           (salt (base64-decode-string salt64))
            (client-final-without-proof (format "c=biws,r=%s" server-nonce))
            (auth-message
             (mongodb--utf8-bytes
@@ -1746,9 +1642,7 @@ values."
            (client-key
             (funcall hmac salted-password (mongodb--utf8-bytes "Client Key")))
            (stored-key
-            (if sha256-p
-                (mongodb--sha256 client-key)
-              (mongodb--sha1 client-key)))
+            (secure-hash (if sha256-p 'sha256 'sha1) client-key nil nil t))
            (client-signature
             (funcall hmac stored-key auth-message))
            (client-proof (mongodb--xor-bytes client-key client-signature))
@@ -1758,7 +1652,7 @@ values."
             (funcall hmac server-key auth-message)))
       (list :message
             (format "%s,p=%s" client-final-without-proof
-                    (mongodb--base64-encode client-proof))
+                    (base64-encode-string client-proof t))
             :server-signature server-signature))))
 
 (defun mongodb--choose-auth-mechanism (credential hello)
@@ -1819,7 +1713,7 @@ values."
               (signal 'mongodb-error
                       (list (format "MongoDB SCRAM authentication failed: %s" error-text))))
             (when-let* ((verifier (cdr (assoc "v" attrs))))
-              (unless (equal (mongodb--base64-decode verifier)
+              (unless (equal (base64-decode-string verifier)
                              (plist-get final-data :server-signature))
                 (signal 'mongodb-error
                         (list "MongoDB SCRAM server signature verification failed")))
@@ -1875,16 +1769,15 @@ values."
           (when (<= remaining 0)
             (signal 'mongodb-error (list "MongoDB response timed out")))
           (accept-process-output proc (min remaining 0.05))))
-      (let ((data (buffer-substring-no-properties (point-min) (+ (point-min) count))))
-        (delete-region (point-min) (+ (point-min) count))
-        (mongodb--byte-string data)))))
+      (prog1 (buffer-substring-no-properties (point-min) (+ (point-min) count))
+        (delete-region (point-min) (+ (point-min) count))))))
 
 (cl-defstruct mongodb--pending
   request-id callback timer filter)
 
 (defun mongodb--message-length (conn header)
   "Validate and return the wire length in HEADER for CONN."
-  (let ((length (mongodb--read-int32 (make-mongodb--reader :data (mongodb--byte-string header) :pos 0)))
+  (let ((length (mongodb--read-int32 (make-mongodb--reader :data header :pos 0)))
         (maximum (mongodb-conn-max-message-size-bytes conn)))
     (unless (and (integerp maximum) (>= length 16) (<= length maximum))
       (signal 'mongodb-error
@@ -1937,14 +1830,13 @@ EXPECTED-RESPONSE-TO must match the reply header when non-nil."
                        conn (buffer-substring-no-properties (point-min) (+ (point-min) 4)))))
           (when (>= (buffer-size) length)
             (let ((frame (mongodb--decode-message-frame
-                          (mongodb--byte-string
-                           (buffer-substring-no-properties (point-min) (+ (point-min) length))))))
+                          (buffer-substring-no-properties
+                           (point-min) (+ (point-min) length)))))
               (mongodb--validate-response-to frame (mongodb--pending-request-id pending))
               (delete-region (point-min) (+ (point-min) length))
               (let* ((response (mongodb--decoded-message-document frame))
                      (error (unless (mongodb--response-ok-p response)
-                              (condition-case err (mongodb--signal-command-error response)
-                                (mongodb-error err)))))
+                              (mongodb--command-error response))))
                 (mongodb--finish-async conn (unless error response) error)))))))))
 
 (defun mongodb--async-filter (process bytes)
@@ -2069,12 +1961,17 @@ The containing BSON size check also bounds every embedded document."
      ((listp labels) labels)
      (t nil))))
 
+(defun mongodb--command-error (response)
+  "Return a `mongodb-error' condition list describing RESPONSE."
+  (list 'mongodb-error
+        (mongodb--response-message response)
+        :error-labels
+        (mongodb--response-error-labels response)))
+
 (defun mongodb--signal-command-error (response)
   "Signal a MongoDB command error from RESPONSE."
-  (signal 'mongodb-error
-          (list (mongodb--response-message response)
-                :error-labels
-                (mongodb--response-error-labels response))))
+  (let ((err (mongodb--command-error response)))
+    (signal (car err) (cdr err))))
 
 (defun mongodb-error-labels (condition)
   "Return MongoDB error labels from CONDITION."
@@ -2155,19 +2052,16 @@ CONN remains busy until CALLBACK starts; CALLBACK may start another command."
 When VERIFY-SERVER is non-nil, reject certificate and hostname failures."
   (unless (gnutls-available-p)
     (signal 'mongodb-error (list "MongoDB TLS requires GnuTLS support")))
-  (gnutls-negotiate
-   :process proc
-   :type 'gnutls-x509pki
-   :hostname host
-   :priority-string "NORMAL"
-   :verify-error verify-server
-   :verify-hostname-error verify-server)
-  (let ((deadline (+ (float-time) timeout)))
-    (while (and (eq (process-status proc) 'open)
-                (process-contact proc :gnutls-boot-parameters))
-      (when (> (float-time) deadline)
-        (signal 'mongodb-error (list "MongoDB TLS negotiation timed out")))
-      (accept-process-output proc 0.05)))
+  (with-timeout (timeout
+                 (signal 'mongodb-error
+                         (list "MongoDB TLS negotiation timed out")))
+    (gnutls-negotiate
+     :process proc
+     :type 'gnutls-x509pki
+     :hostname host
+     :priority-string "NORMAL"
+     :verify-error verify-server
+     :verify-hostname-error verify-server))
   (unless (process-live-p proc)
     (signal 'mongodb-error (list "MongoDB TLS connection closed"))))
 
@@ -2240,10 +2134,7 @@ When VERIFY-SERVER is non-nil, reject certificate and hostname failures."
                      :host host
                      :port port
                      :database database
-                     :params params
-                     :credential credential
-                     :closed nil
-                     :live t))
+                     :credential credential))
               (let ((hello (mongodb--send-document
                             conn (mongodb--hello-command credential)
                             mongodb-connect-timeout-seconds)))
@@ -2274,9 +2165,8 @@ When VERIFY-SERVER is non-nil, reject certificate and hostname failures."
   "Disconnect MongoDB CONN."
   (when (mongodb-conn-p conn)
     (mongodb--finish-async conn nil '(mongodb-error "MongoDB connection closed"))
-    (setf (mongodb-conn-busy conn) nil)
-    (setf (mongodb-conn-live conn) nil)
-    (setf (mongodb-conn-closed conn) t)
+    (setf (mongodb-conn-busy conn) nil
+          (mongodb-conn-closed conn) t)
     (let ((process (mongodb-conn-process conn))
           (buffer (mongodb-conn-buffer conn)))
       (when (process-live-p process)
@@ -2289,9 +2179,7 @@ When VERIFY-SERVER is non-nil, reject certificate and hostname failures."
   "Return non-nil when CONN is live."
   (and (mongodb-conn-p conn)
        (not (mongodb-conn-closed conn))
-       (mongodb-conn-live conn)
-       (let ((process (mongodb-conn-process conn)))
-         (and process (process-live-p process)))))
+       (process-live-p (mongodb-conn-process conn))))
 
 (defun mongodb-connection-host (conn)
   "Return the normalized server host for MongoDB CONN."
@@ -2409,44 +2297,33 @@ synchronous cursor helpers.  Every wire command keeps its response timeout."
              (funcall callback documents error)))
          (fail (error)
            (if (and (/= cursor-id 0) (mongodb-live-p conn))
-               (let ((dispatch-error
-                      (condition-case err
-                          (progn
-                            (mongodb-command-async
-                             conn database (mongodb--kill-cursors-command collection (list cursor-id))
-                             (lambda (&rest _) (finish nil error)) timeout)
-                            nil)
-                        (mongodb-error err))))
-                 (when dispatch-error (finish nil error)))
+               (condition-case nil
+                   (mongodb-command-async
+                    conn database (mongodb--kill-cursors-command collection (list cursor-id))
+                    (lambda (&rest _) (finish nil error)) timeout)
+                 (mongodb-error (finish nil error)))
              (finish nil error)))
          (receive (response error key)
            (if error (fail error)
-             (let ((decode-error
-                    (condition-case err
-                        (let ((cursor (cdr (assoc "cursor" response))))
-                          (setq cursor-id (mongodb--cursor-id cursor)
-                                collection (mongodb--cursor-namespace-collection cursor database collection))
-                          (let ((batch (mongodb--cursor-batch cursor key)))
-                            (setq count (+ count (length batch)))
-                            (when (> count limit)
-                              (signal 'mongodb-error
-                                      (list (format "MongoDB cursor exceeds %d-document limit" limit))))
-                            (push (append batch nil) batches))
-                          nil)
-                      (mongodb-error err))))
-               (cond
-                (decode-error (fail decode-error))
-                ((zerop cursor-id) (finish (apply #'append (nreverse batches)) nil))
-                (t
-                 (let ((dispatch-error
-                        (condition-case err
-                            (progn
-                              (mongodb-command-async
-                               conn database (mongodb--get-more-command collection cursor-id)
-                               (lambda (reply error) (receive reply error "nextBatch")) timeout)
-                              nil)
-                          (mongodb-error err))))
-                   (when dispatch-error (fail dispatch-error)))))))))
+             (let (done)
+               (condition-case err
+                   (let ((cursor (cdr (assoc "cursor" response))))
+                     (setq cursor-id (mongodb--cursor-id cursor)
+                           collection (mongodb--cursor-namespace-collection cursor database collection))
+                     (let ((batch (mongodb--cursor-batch cursor key)))
+                       (setq count (+ count (length batch)))
+                       (when (> count limit)
+                         (signal 'mongodb-error
+                                 (list (format "MongoDB cursor exceeds %d-document limit" limit))))
+                       (push (append batch nil) batches))
+                     (if (zerop cursor-id)
+                         (setq done t)
+                       (mongodb-command-async
+                        conn database (mongodb--get-more-command collection cursor-id)
+                        (lambda (reply error) (receive reply error "nextBatch")) timeout)))
+                 (mongodb-error (fail err)))
+               (when done
+                 (finish (apply #'append (nreverse batches)) nil))))))
       ;; Initial dispatch errors retain the command API's immediate-error contract.
       (mongodb-command-async conn database command
                              (lambda (response error) (receive response error "firstBatch")) timeout))))
