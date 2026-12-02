@@ -7,14 +7,21 @@
 
 (require 'cl-lib)
 (require 'ert)
+(require 'hex-util)
 (require 'mongodb)
 
 (defun mongodb-test--hex-bytes (hex)
   "Return unibyte data decoded from HEX."
-  (apply #'unibyte-string
-         (cl-loop for offset from 0 below (length hex) by 2
-                  collect (string-to-number
-                           (substring hex offset (+ offset 2)) 16))))
+  (decode-hex-string hex))
+
+(defun mongodb-test--decode-document (data)
+  "Decode BSON DATA into an alist, rejecting trailing bytes."
+  (let* ((reader (make-mongodb--reader :data data :pos 0))
+         (document (mongodb--decode-document reader)))
+    (unless (= (mongodb--reader-pos reader) (length data))
+      (signal 'mongodb-error
+              (list "MongoDB BSON document has trailing bytes")))
+    document))
 
 (ert-deftest mongodb-test-little-endian-primitives ()
   (let* ((data (concat (mongodb--pack-int32 -1)
@@ -78,8 +85,6 @@
     (cl-letf (((symbol-function 'gnutls-available-p) (lambda () t))
               ((symbol-function 'gnutls-negotiate)
                (lambda (&rest args) (setq captured args)))
-              ((symbol-function 'process-status) (lambda (_proc) 'open))
-              ((symbol-function 'process-contact) (lambda (&rest _args) nil))
               ((symbol-function 'process-live-p) (lambda (_proc) t)))
       (mongodb--upgrade-to-tls 'proc "db.example" 1 t))
     (should (eq (plist-get captured :verify-error) t))
@@ -89,8 +94,8 @@
 (defmacro mongodb-test--with-pipe-conn (spec &rest body)
   "Run BODY with a live `mongodb-conn' over a fresh pipe process.
 SPEC is (VAR EXTRA-SLOT...); EXTRA-SLOTS are passed to `make-mongodb-conn'
-after the process, buffer, and :live t.  Cleanup runs even when an
-assertion fails, so a red test cannot leak the process or buffer."
+after the process and buffer.  Cleanup runs even when an assertion fails,
+so a red test cannot leak the process or buffer."
   (declare (indent 1) (debug ((symbolp &rest form) body)))
   (let ((buf (make-symbol "buffer"))
         (proc (make-symbol "process"))
@@ -98,9 +103,11 @@ assertion fails, so a red test cannot leak the process or buffer."
         (slots (cdr spec)))
     `(let* ((,buf (generate-new-buffer " *mongodb-test-conn*"))
             (,proc (make-pipe-process :name "mongodb-test-conn"
-                                      :buffer ,buf :noquery t))
-            (,var (make-mongodb-conn :process ,proc :buffer ,buf :live t
+                                      :buffer ,buf :coding 'binary :noquery t))
+            (,var (make-mongodb-conn :process ,proc :buffer ,buf
                                      ,@slots)))
+       (with-current-buffer ,buf
+         (set-buffer-multibyte nil))
        (set-process-sentinel ,proc #'mongodb--process-sentinel)
        (unwind-protect
            (progn ,@body)
@@ -126,7 +133,7 @@ before the peer closed must stay parseable."
       (accept-process-output nil 0.05)
       (should (process-get proc 'mongodb-error))
       (should (equal (with-current-buffer buffer (buffer-string)) reply))
-      (should (equal (mongodb--decode-document-from-string
+      (should (equal (mongodb-test--decode-document
                       (with-current-buffer buffer (buffer-string)))
                      '(("ok" . 1.0)))))))
 
@@ -238,7 +245,7 @@ It reads the vector that real BSON decoding returns."
   (let ((credential (make-mongodb--credential :username "user")))
     (dolist (case '((["SCRAM-SHA-1" "SCRAM-SHA-256"] "SCRAM-SHA-256")
                     (["SCRAM-SHA-1"] "SCRAM-SHA-1")))
-      (let ((hello (mongodb--decode-document-from-string
+      (let ((hello (mongodb-test--decode-document
                     (mongodb--encode-document
                      (list (cons "saslSupportedMechs" (car case)))))))
         (should (equal (mongodb--choose-auth-mechanism credential hello)
@@ -262,7 +269,7 @@ and hmac, including a password whose non-breaking space SASLprep would change."
                           "r=fixed-server,s=c2FsdA==,i=4096")))
       (should (equal (plist-get result :message)
                      (concat "c=biws,r=fixed-server,p=" proof)))
-      (should (equal (mongodb--bytes-to-hex (plist-get result :server-signature))
+      (should (equal (encode-hex-string (plist-get result :server-signature))
                      signature)))))
 
 (ert-deftest mongodb-test-pbkdf2-iterations-and-binary-inputs ()
@@ -285,9 +292,9 @@ independently checked with Python hashlib.pbkdf2_hmac."
                    "8c1da390e3d2cbeb127a294f6dd25165691c4df9"
                    "7a26a4077c666be9ba44d66eb32365539518c38ddf34b2429b739c29920def7f")))
     (pcase-let ((`(,secret ,salt ,iterations ,sha1 ,sha256) case))
-      (should (equal (mongodb--bytes-to-hex
+      (should (equal (encode-hex-string
                       (mongodb--pbkdf2 #'mongodb--hmac-sha1 secret salt iterations)) sha1))
-      (should (equal (mongodb--bytes-to-hex
+      (should (equal (encode-hex-string
                       (mongodb--pbkdf2 #'mongodb--hmac-sha256 secret salt iterations)) sha256)))))
 
 (ert-deftest mongodb-test-pbkdf2-iteration-boundaries ()
@@ -312,7 +319,7 @@ independently checked with Python hashlib.pbkdf2_hmac."
                  "0C0000000261000000000000"
                  "0500000000FF"))
     (should-error
-     (mongodb--decode-document-from-string (mongodb-test--hex-bytes hex))
+     (mongodb-test--decode-document (mongodb-test--hex-bytes hex))
      :type 'mongodb-error)))
 
 (ert-deftest mongodb-test-noncanonical-decimal128-canonicalizes ()
@@ -326,7 +333,7 @@ is a fixed point."
                   ("18000000136400FFFFFFFFFFFFFFFFFFFFFFFFFFFF116C00" . "0E+3")
                   ("18000000136400BEBAFECAEFBEADDE341200000000007C00" . "NaN")))
     (let* ((bytes (mongodb-test--hex-bytes (car case)))
-           (document (mongodb--decode-document-from-string bytes))
+           (document (mongodb-test--decode-document bytes))
            (decimal (cdr (assoc "d" document))))
       (should (mongodb-decimal128-p decimal))
       (should (equal (mongodb-decimal128-value decimal) (cdr case)))
@@ -334,7 +341,7 @@ is a fixed point."
         (should-not (equal canonical bytes))
         ;; The canonical form is a fixed point.
         (should (equal (mongodb--encode-document
-                        (mongodb--decode-document-from-string canonical))
+                        (mongodb-test--decode-document canonical))
                        canonical))))))
 
 (ert-deftest mongodb-test-auth-database-alias-and-connection-metadata ()
@@ -758,13 +765,13 @@ from the server can be written back without changing its BSON type.  The
 one canonicalization is NaN payloads, covered separately: this document
 carries the canonical quiet NaN, which roundtrips byte-identically."
   (let* ((bytes (mongodb--encode-document (mongodb-test--all-types-document)))
-         (decoded (mongodb--decode-document-from-string bytes))
+         (decoded (mongodb-test--decode-document bytes))
          (re-encoded (mongodb--encode-document decoded)))
     (should (equal bytes re-encoded))
     ;; The decoded representation is a fixed point, so a document that
     ;; roundtrips twice keeps the same shapes.
     (should (equal decoded
-                   (mongodb--decode-document-from-string re-encoded)))))
+                   (mongodb-test--decode-document re-encoded)))))
 
 (ert-deftest mongodb-test-bson-decode-distinguishes-empty-collections ()
   "Empty array, empty document, and null decode to three distinct values."
@@ -772,7 +779,7 @@ carries the canonical quiet NaN, which roundtrips byte-identically."
                  (list (cons "arr" (vector))
                        (cons "doc" (mongodb-document nil))
                        (cons "null" nil))))
-         (decoded (mongodb--decode-document-from-string bytes)))
+         (decoded (mongodb-test--decode-document bytes)))
     (should (equal (cdr (assoc "arr" decoded)) (vector)))
     (should (mongodb-document-p (cdr (assoc "doc" decoded))))
     (should (null (cdr (assoc "null" decoded))))))
@@ -781,7 +788,7 @@ carries the canonical quiet NaN, which roundtrips byte-identically."
   "Arrays decode to vectors so they stay distinct from alist documents."
   (let* ((bytes (mongodb--encode-document
                  (list (cons "docs" (vector (list (cons "a" 1)))))))
-         (docs (cdr (assoc "docs" (mongodb--decode-document-from-string
+         (docs (cdr (assoc "docs" (mongodb-test--decode-document
                                    bytes)))))
     (should (vectorp docs))
     (should (equal (aref docs 0) '(("a" . 1))))))
@@ -800,7 +807,7 @@ turn it into an ObjectId."
       (should (= (aref (mongodb--encode-element "k" value) 0) #x03))))
   (let* ((bytes (mongodb--encode-document
                  '(("v" . (("$oid" . "65f1a2b3c4d5e6f708090a0b"))))))
-         (decoded (mongodb--decode-document-from-string bytes)))
+         (decoded (mongodb-test--decode-document bytes)))
     (should (equal (mongodb--encode-document decoded) bytes))
     (should (equal (cdr (assoc "v" decoded))
                    '(("$oid" . "65f1a2b3c4d5e6f708090a0b"))))))
@@ -824,7 +831,7 @@ confused with a document that happens to use the same spelling."
                     (cons "undef" (mongodb-undefined))
                     (cons "min" (mongodb-min-key))
                     (cons "max" (mongodb-max-key))))
-         (decoded (mongodb--decode-document-from-string
+         (decoded (mongodb-test--decode-document
                    (mongodb--encode-document doc))))
     (cl-flet ((field (name) (cdr (assoc name decoded))))
       (should (equal (field "name") "Ada"))
@@ -859,7 +866,7 @@ Bare integers re-encode by numeric range, so 0x12 decodes to the
     (ert-info ((format "value: %d" value))
       (let* ((bytes (mongodb--encode-document
                      `(("v" . ,(mongodb-int64 value)))))
-             (decoded (mongodb--decode-document-from-string bytes))
+             (decoded (mongodb-test--decode-document bytes))
              (v (cdr (assoc "v" decoded))))
         (should (= (aref bytes 4) #x12))
         (should (mongodb-int64-p v))
@@ -868,7 +875,7 @@ Bare integers re-encode by numeric range, so 0x12 decodes to the
   ;; Bare int32-range integers keep decoding bare: they re-encode as
   ;; int32 deterministically.
   (let* ((bytes (mongodb--encode-document '(("v" . 7))))
-         (decoded (mongodb--decode-document-from-string bytes)))
+         (decoded (mongodb-test--decode-document bytes)))
     (should (= (aref bytes 4) #x10))
     (should (eql (cdr (assoc "v" decoded)) 7))
     (should (equal (mongodb--encode-document decoded) bytes))))
@@ -890,7 +897,7 @@ roundtrip is semantic equivalence rather than byte identity for NaN."
                     (cons "inf" 1.0e+INF)
                     (cons "ninf" -1.0e+INF)))
          (bytes (mongodb--encode-document doc))
-         (decoded (mongodb--decode-document-from-string bytes)))
+         (decoded (mongodb-test--decode-document bytes)))
     ;; Canonical NaN bit patterns roundtrip byte-identically.
     (should (equal (mongodb--encode-document decoded) bytes))
     (should (isnan (cdr (assoc "nan" decoded))))
@@ -905,10 +912,10 @@ roundtrip is semantic equivalence rather than byte identity for NaN."
                                 (unibyte-string #xbe #xba #xfe #xca
                                                 #x00 #x00 #xf8 #x7f)
                                 (unibyte-string 0)))
-           (redecoded (mongodb--decode-document-from-string payload-nan)))
+           (redecoded (mongodb-test--decode-document payload-nan)))
       (should (isnan (cdr (assoc "n" redecoded))))
       (should-not (equal (mongodb--encode-document redecoded) payload-nan))
-      (should (isnan (cdr (assoc "n" (mongodb--decode-document-from-string
+      (should (isnan (cdr (assoc "n" (mongodb-test--decode-document
                                       (mongodb--encode-document
                                        redecoded)))))))))
 
@@ -1179,7 +1186,7 @@ mongodb://127.0.0.1:27017/clutch_test, to enable them."
             ;; What came back re-encodes to the same bytes we stored.
             (should (equal (mongodb--encode-document stored)
                            (mongodb--encode-document
-                            (mongodb--decode-document-from-string
+                            (mongodb-test--decode-document
                              (mongodb--encode-document doc)))))))
       (ignore-errors
         (mongodb-command conn database `(("drop" . ,collection))))
