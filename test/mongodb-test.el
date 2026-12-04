@@ -645,15 +645,11 @@ is a fixed point."
     (should (equal (cdr (assoc "collection" (car commands))) "users"))))
 
 (ert-deftest mongodb-test-error-labels-come-from-condition-data ()
-  (condition-case err
-      (mongodb--signal-command-error
-       '(("ok" . 0)
-         ("errmsg" . "not primary")
-         ("errorLabels" . ["RetryableWriteError" "TransientTransactionError"])))
-    (mongodb-error
-     (should (equal (mongodb-error-labels err)
-                    '("RetryableWriteError" "TransientTransactionError")))
-     (should (member "RetryableWriteError" (mongodb-error-labels err))))))
+  (let ((reply '(("ok" . 0) ("errmsg" . "not primary")
+                 ("errorLabels" . ["RetryableWriteError" "TransientTransactionError"]))))
+    (should (equal (mongodb-error-labels
+                    (should-error (mongodb--signal-command-error reply) :type 'mongodb-error))
+                   '("RetryableWriteError" "TransientTransactionError")))))
 
 (ert-deftest mongodb-test-insert-builds-command-with-generated-id ()
   (let (captured)
