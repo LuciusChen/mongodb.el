@@ -197,8 +197,7 @@ before the peer closed must stay parseable."
   (let ((times '(0 2)))
     (cl-letf (((symbol-function 'float-time)
                (lambda (&optional _time) (pop times)))
-              ((symbol-function 'process-status) (lambda (_proc) 'connect))
-              ((symbol-function 'accept-process-output) #'ignore))
+              ((symbol-function 'process-status) (lambda (_proc) 'connect)))
       (should-error (mongodb--wait-for-connect 'proc "db" 27017 1)
                     :type 'mongodb-error))))
 
