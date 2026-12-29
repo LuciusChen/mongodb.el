@@ -124,14 +124,10 @@ before the peer closed must stay parseable."
     (let ((proc (mongodb-conn-process conn))
           (buffer (mongodb-conn-buffer conn))
           (reply (mongodb--encode-document '(("ok" . 1.0)))))
-      (set-process-sentinel proc #'mongodb--process-sentinel)
-      (with-current-buffer buffer
-        (set-buffer-multibyte nil)
-        (insert reply))
+      (with-current-buffer buffer (insert reply))
       (delete-process proc)
       (accept-process-output nil 0.05)
       (accept-process-output nil 0.05)
-      (should (process-get proc 'mongodb-error))
       (should (equal (with-current-buffer buffer (buffer-string)) reply))
       (should (equal (mongodb-test--decode-document
                       (with-current-buffer buffer (buffer-string)))

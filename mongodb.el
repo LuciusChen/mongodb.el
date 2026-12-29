@@ -2065,10 +2065,9 @@ When VERIFY-SERVER is non-nil, reject certificate and hostname failures."
   (unless (process-live-p proc)
     (signal 'mongodb-error (list "MongoDB TLS connection closed"))))
 
-(defun mongodb--process-sentinel (process event)
-  "Record PROCESS termination EVENT, preserving any complete buffered reply."
+(defun mongodb--process-sentinel (process _event)
+  "Finish pending work on PROCESS without adding close text to the wire buffer."
   (unless (process-live-p process)
-    (process-put process 'mongodb-error (string-trim event))
     (when-let* ((conn (process-get process 'mongodb-connection))
                 ((mongodb-conn-pending conn)))
       (condition-case err
